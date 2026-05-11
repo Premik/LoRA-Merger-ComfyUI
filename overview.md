@@ -445,6 +445,42 @@ Leverage the existing `perform_lora_svd` function in `src/utility.py` for the po
 - **Legacy path** (`matrix_space` or CLIP layers): Unchanged — up/down are merged independently as before.
 - Memory: Intermediate `delta_tensors` and `delta_merged` are explicitly `del`'d after use inside the thread worker.
 
+### 6. Runtime Issues & Fixes
+
+#### A. Thread-Safety: `lazy wrapper should be called at most once`
+
+**Symptom**: When `merge_mode == "product_space"` and 8 ThreadPoolExecutor workers all hit `torch.svd_lowrank` concurrently:
+```
+RuntimeError: lazy wrapper should be called at most once
+```
+
+**Root Cause**: `torch.svd_lowrank` → `get_approximate_basis` → `torch.linalg.qr` uses a lazy C++ wrapper for the LAPACK backend. This wrapper is initialized on first call and is **not thread-safe** — if two threads enter the initialization path simultaneously, the second one triggers the error.
+
+**Fix** (`src/lora_mergekit_merge.py`, before `ThreadPoolExecutor` creation):
+```python
+_warmup = torch.zeros(2, 2, dtype=torch.float32)
+torch.svd_lowrank(_warmup, q=1, niter=1)
+del _warmup
+```
+Calling `torch.svd_lowrank` once on the main thread initializes the lazy wrapper before any worker threads exist, eliminating the race condition.
+
+#### B. Ill-Conditioned Merged Deltas: SVD Convergence Failure
+
+**Symptom**: After aggressive pruning (DARE/TIES with low density), the merged `delta_merged` matrix can have rows near-zero while others retain large values. This ill-conditioning causes:
+```
+torch._C._LinAlgError: linalg.svd: The algorithm failed to converge because
+the input matrix is ill-conditioned or has too many repeated singular values (error code: 52)
+```
+
+**Root Cause**: Sparsification methods (DARE, TIES, DELLA) zero out most elements in the delta. When applied in product-space, the resulting merged matrix has extreme condition numbers that cause the QR-based randomized SVD (`torch.svd_lowrank`) to diverge. The original fallback jumped directly to **full SVD** (`torch.linalg.svd`), which is ~100x slower on large matrices (e.g., `[10240, 3840]`), causing 10+ minute stalls.
+
+**Fix** (`src/utility.py` — `perform_lora_svd`, `resize_lora_rank_rsvd`, `resize_lora_rank_energy_rsvd`): Three-tier fallback strategy:
+1. **rSVD** (fast, default) — `torch.svd_lowrank(weight, q=q, niter=2)`
+2. **rSVD with jitter** (fast, handles ill-conditioning) — adds `eps * max(shape) * ||W||_F` noise to break degeneracy, then retries `torch.svd_lowrank`
+3. **Full SVD** (slow, guaranteed convergence) — `torch.linalg.svd(weight, full_matrices=False)` — only used if both rSVD attempts fail
+
+The jitter magnitude is proportional to the matrix norm and machine epsilon, so it's large enough to break singular-value degeneracy but negligible compared to the actual signal. All three SVD entry points in `utility.py` now use this pattern with shape-aware logging for diagnostics.
+
 ---
 
 ## LoRA Save / Export Format

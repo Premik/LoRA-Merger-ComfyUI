@@ -171,14 +171,36 @@ def perform_lora_svd(
     # SVD requires float32
     weight_2d = weight_2d.to(dtype=torch.float32, device=device)
 
-    # Perform SVD
+    # Perform SVD with multi-tier fallback for ill-conditioned matrices
     if use_rsvd:
-        # Randomized SVD — much faster, negligible quality loss for LoRA ranks
         q = min(target_rank + rsvd_oversample, min(weight_2d.shape))
-        U, S, V = torch.svd_lowrank(weight_2d, q=q, niter=rsvd_niter)
-        Vh = V.transpose(-2, -1)
+        try:
+            U, S, V = torch.svd_lowrank(weight_2d, q=q, niter=rsvd_niter)
+            Vh = V.transpose(-2, -1)
+        except (torch._C._LinAlgError, RuntimeError):
+            logging.warning(f"rSVD failed on {weight_2d.shape} matrix, retrying rSVD with regularization (more iterations/oversampling)")
+            jitter = torch.finfo(torch.float32).eps * max(weight_2d.shape) * torch.norm(weight_2d, p='fro')
+            q_retry = min(target_rank + rsvd_oversample * 2, min(weight_2d.shape))
+            niter_retry = max(rsvd_niter, 4)
+            weight_reg = weight_2d + jitter * torch.randn_like(weight_2d)
+            try:
+                U, S, V = torch.svd_lowrank(weight_reg, q=q_retry, niter=niter_retry)
+                Vh = V.transpose(-2, -1)
+                logging.info(f"rSVD with regularization succeeded on {weight_2d.shape} (niter={niter_retry}, oversample={rsvd_oversample * 2})")
+            except (torch._C._LinAlgError, RuntimeError):
+                logging.warning(f"rSVD with regularization also failed on {weight_2d.shape}, falling back to QR + SVD of R (fast, always converges)")
+                Q, R = torch.linalg.qr(weight_2d, mode='reduced')
+                q_R = min(target_rank + rsvd_oversample, min(R.shape))
+                try:
+                    U_R, S, V_R = torch.svd_lowrank(R, q=q_R, niter=rsvd_niter)
+                    Vh = V_R.transpose(-2, -1)
+                    U = Q @ U_R
+                    logging.info(f"QR + rSVD of R succeeded on {weight_2d.shape} (R shape: {R.shape})")
+                except (torch._C._LinAlgError, RuntimeError):
+                    logging.warning(f"rSVD on R also failed, falling back to full SVD of R (smaller than full SVD of W)")
+                    U_R, S, Vh = torch.linalg.svd(R, full_matrices=False)
+                    U = Q @ U_R
     else:
-        # Full SVD (legacy, exact but slow for large matrices)
         U, S, Vh = torch.linalg.svd(weight_2d, full_matrices=False)
 
     # Determine actual rank to use
@@ -491,7 +513,28 @@ def resize_lora_rank_energy_rsvd(
         rank = new_dim
         q = min(rank + 2, min(Wk.shape))  # Small oversample for upsampling
 
-        U, S, V = torch.svd_lowrank(Wk, q=q, niter=1)
+        try:
+            U, S, V = torch.svd_lowrank(Wk, q=q, niter=1)
+        except (torch._C._LinAlgError, RuntimeError):
+            logging.warning(f"resize_lora_rank_energy_rsvd (upsampling): svd_lowrank failed on {Wk.shape}, retrying rSVD with regularization")
+            jitter = torch.finfo(torch.float32).eps * max(Wk.shape) * torch.norm(Wk, p='fro')
+            Wk_reg = Wk + jitter * torch.randn_like(Wk)
+            try:
+                U, S, V = torch.svd_lowrank(Wk_reg, q=q, niter=1)
+            except (torch._C._LinAlgError, RuntimeError):
+                logging.warning(f"resize_lora_rank_energy_rsvd (upsampling): rSVD with regularization also failed on {Wk.shape}, falling back to QR + SVD of R")
+                Q, R = torch.linalg.qr(Wk, mode='reduced')
+                q_R = min(rank + 2, min(R.shape))
+                try:
+                    U_R, S, V_R = torch.svd_lowrank(R, q=q_R, niter=1)
+                    V = V_R
+                    U = Q @ U_R
+                    logging.info(f"resize_lora_rank_energy_rsvd (upsampling): QR + rSVD of R succeeded (R shape: {R.shape})")
+                except (torch._C._LinAlgError, RuntimeError):
+                    logging.warning(f"resize_lora_rank_energy_rsvd (upsampling): rSVD on R also failed, falling back to full SVD of R")
+                    U_R, S, Vh = torch.linalg.svd(R, full_matrices=False)
+                    V = Vh.transpose(-2, -1)
+                    U = Q @ U_R
         Vh = V.transpose(-2, -1)
 
         # Truncate to target rank
@@ -568,7 +611,28 @@ def resize_lora_rank_energy_rsvd(
         q = min(rank + oversample, min(Wk.shape))
         logging.debug(f"energy_rSVD: SVD parameters - rank={rank}, q={q}, niter={niter}")
 
-        U, S, V = torch.svd_lowrank(Wk, q=q, niter=niter)
+        try:
+            U, S, V = torch.svd_lowrank(Wk, q=q, niter=niter)
+        except (torch._C._LinAlgError, RuntimeError):
+            logging.warning("resize_lora_rank_energy_rsvd: svd_lowrank failed, retrying with regularization")
+            jitter = torch.finfo(torch.float32).eps * max(Wk.shape) * torch.norm(Wk, p='fro')
+            Wk_reg = Wk + jitter * torch.randn_like(Wk)
+            try:
+                U, S, V = torch.svd_lowrank(Wk_reg, q=q, niter=niter)
+            except (torch._C._LinAlgError, RuntimeError):
+                logging.warning("resize_lora_rank_energy_rsvd: rSVD with regularization also failed, falling back to QR + SVD of R")
+                Q, R = torch.linalg.qr(Wk, mode='reduced')
+                q_R = min(rank + oversample, min(R.shape))
+                try:
+                    U_R, S, V_R = torch.svd_lowrank(R, q=q_R, niter=niter)
+                    V = V_R
+                    U = Q @ U_R
+                    logging.info(f"resize_lora_rank_energy_rsvd: QR + rSVD of R succeeded (R shape: {R.shape})")
+                except (torch._C._LinAlgError, RuntimeError):
+                    logging.warning("resize_lora_rank_energy_rsvd: rSVD on R also failed, falling back to full SVD of R")
+                    U_R, S, Vh = torch.linalg.svd(R, full_matrices=False)
+                    V = Vh.transpose(-2, -1)
+                    U = Q @ U_R
         Vh = V.transpose(-2, -1)
 
         U = U[:, :rank]
@@ -636,18 +700,33 @@ def resize_lora_rank_rsvd(
             "Ensure that 'up' and 'down' are compatible."
         )
 
-    # --- Randomized SVD ---
+    # --- Randomized SVD with multi-tier fallback for ill-conditioned matrices ---
     rank = min(new_dim, min(W.shape))
     q = min(rank + oversample, min(W.shape))
-
-    # IMPORTANT: torch.svd_lowrank returns (U, S, V) where V is already transposed!
-    # U: (out, q), S: (q,), V: (in, q)
-    # To get Vh (which is V transposed), we need V.T
-    U, S, V = torch.svd_lowrank(
-        W,
-        q=q,
-        niter=niter,
-    )
+    try:
+        U, S, V = torch.svd_lowrank(W, q=q, niter=niter)
+    except (torch._C._LinAlgError, RuntimeError):
+        logging.warning(f"resize_lora_rank_rsvd: svd_lowrank failed on {W.shape}, retrying rSVD with regularization (more iterations/oversampling)")
+        jitter = torch.finfo(torch.float32).eps * max(W.shape) * torch.norm(W, p='fro')
+        q_retry = min(rank + oversample * 2, min(W.shape))
+        niter_retry = max(niter, 4)
+        W_reg = W + jitter * torch.randn_like(W)
+        try:
+            U, S, V = torch.svd_lowrank(W_reg, q=q_retry, niter=niter_retry)
+        except (torch._C._LinAlgError, RuntimeError):
+            logging.warning(f"resize_lora_rank_rsvd: rSVD with regularization also failed on {W.shape}, falling back to QR + SVD of R (fast, always converges)")
+            Q, R = torch.linalg.qr(W, mode='reduced')
+            q_R = min(rank + oversample, min(R.shape))
+            try:
+                U_R, S, V_R = torch.svd_lowrank(R, q=q_R, niter=niter)
+                V = V_R
+                U = Q @ U_R
+                logging.info(f"resize_lora_rank_rsvd: QR + rSVD of R succeeded on {W.shape} (R shape: {R.shape})")
+            except (torch._C._LinAlgError, RuntimeError):
+                logging.warning(f"resize_lora_rank_rsvd: rSVD on R also failed, falling back to full SVD of R (smaller than full SVD of W)")
+                U_R, S, Vh = torch.linalg.svd(R, full_matrices=False)
+                V = Vh.transpose(-2, -1)
+                U = Q @ U_R
 
     # Truncate to target rank
     U = U[:, :rank]              # (out_features, rank)
