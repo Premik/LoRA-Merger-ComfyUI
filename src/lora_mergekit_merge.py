@@ -360,6 +360,15 @@ Outputs:
 
         adapter_state_dict = {}
 
+        # Warm up torch.svd_lowrank on the main thread before entering the
+        # ThreadPoolExecutor.  torch.linalg.qr (used internally by
+        # svd_lowrank) has a lazy wrapper that is not thread-safe; if the
+        # first call happens inside a worker thread, concurrent workers can
+        # hit "lazy wrapper should be called at most once".
+        _warmup = torch.zeros(2, 2, dtype=torch.float32)
+        torch.svd_lowrank(_warmup, q=1, niter=1)
+        del _warmup
+
         # Batch progress bar updates to reduce overhead for large layer counts (900+)
         update_frequency = max(1, len(keys_to_process) // 100)  # Update at most 100 times
         completed_count = 0
