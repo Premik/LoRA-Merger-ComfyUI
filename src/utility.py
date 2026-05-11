@@ -114,7 +114,10 @@ def perform_lora_svd(
     dynamic_param: float = None,
     scale: float = 1.0,
     distribute_singular_values: bool = True,
-    return_statistics: bool = False
+    return_statistics: bool = False,
+    use_rsvd: bool = False,
+    rsvd_niter: int = 2,
+    rsvd_oversample: int = 4,
 ) -> Tuple:
     """
     Unified SVD function for LoRA rank resizing.
@@ -137,6 +140,10 @@ def perform_lora_svd(
         distribute_singular_values: If True, split sqrt(S) between U and Vh (symmetric);
                                     if False, put all S in U (asymmetric, used by lora_resize)
         return_statistics: If True, return dictionary with statistics
+        use_rsvd: If True, use randomized SVD (torch.svd_lowrank) instead of full SVD.
+                  Much faster (10-100x) with negligible quality loss for LoRA reconstruction.
+        rsvd_niter: Number of power iterations for randomized SVD (default: 2, higher = more accurate)
+        rsvd_oversample: Oversampling parameter for randomized SVD (default: 4)
 
     Returns:
         If return_statistics is False:
@@ -164,8 +171,15 @@ def perform_lora_svd(
     # SVD requires float32
     weight_2d = weight_2d.to(dtype=torch.float32, device=device)
 
-    # Perform SVD (this operation itself cannot be interrupted)
-    U, S, Vh = torch.linalg.svd(weight_2d, full_matrices=False)
+    # Perform SVD
+    if use_rsvd:
+        # Randomized SVD — much faster, negligible quality loss for LoRA ranks
+        q = min(target_rank + rsvd_oversample, min(weight_2d.shape))
+        U, S, V = torch.svd_lowrank(weight_2d, q=q, niter=rsvd_niter)
+        Vh = V.transpose(-2, -1)
+    else:
+        # Full SVD (legacy, exact but slow for large matrices)
+        U, S, Vh = torch.linalg.svd(weight_2d, full_matrices=False)
 
     # Determine actual rank to use
     if dynamic_method is None:

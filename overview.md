@@ -27,14 +27,7 @@ Advanced LoRA merging for ComfyUI with Mergekit integration, supporting 8+ merge
 | `lora_dir_stacker.py` | `LoraStackFromDir` | Bulk-load all LoRAs from a directory with unified strength control |
 | `lora_decompose.py` | `LoraDecompose` | Decomposes LoRA stack into `(up, down, alpha)` tensors with hash-based caching and SVD support |
 | `lora_apply.py` | `LoraApply` | Applies merged LoRA to MODEL and CLIP via `add_patches()` |
-| `lora_save.py` | `LoraSave` | Saves merged LoRA to disk in standard safetensors format |
-| `lora_resize.py` | `LoraResizer` | Resizes LoRA rank via SVD decomposition |
-| `lora_selector.py` | `LoRASelect` | Single LoRA selection node |
-| `lora_block_sampler.py` | `LoRABlockSampler` | Block-wise sampling for layer experiments |
-| `lora_stack_sampler.py` | `LoRAStackSampler` | Iterative per-LoRA sampling with comparison grids |
-| `lora_parameter_sweep_sampler.py` | `LoRAParameterSweepSampler` | Sweep merge parameters to find optimal values |
-| `nodes_merge_methods.py` | 11 method classes | Config nodes for each merge algorithm (Linear, TIES, DARE, SLERP, etc.) |
-| `nodes_lora_modifier.py` | `LoRAModifier` | Block-wise scaling for fine-grained layer control |
+| `lora_save.py` | `LoraSave` | Saves merged LoRA to disk in Kohya/A1111 safetensors format (not PEFT) |
 
 #### `src/merge/` — Merge Engine
 
@@ -135,7 +128,7 @@ LoRA Files
 | **PM TIES / PM DARE / PM SLERP / ...** | `nodes_merge_methods.py` | Configure algorithm-specific parameters |
 | **PM LoRA Merger (Mergekit)** | `lora_mergekit_merge.py` | Execute merge using dispatcher + algorithms |
 | **PM LoRA Apply** | `lora_apply.py` | Patch model with merged LoRA |
-| **PM LoRA Save** | `lora_save.py` | Export merged LoRA to disk |
+| **PM LoRA Save** | `lora_save.py` | Export merged LoRA to disk (Kohya/A1111 safetensors, not PEFT) |
 
 ### Merge Algorithms (in `src/merge/algorithms.py`)
 
@@ -442,3 +435,201 @@ Leverage the existing `perform_lora_svd` function in `src/utility.py` for the po
 ### 4. Memory Management & Testing
 - The intermediate `W` tensors are large `[out_features, in_features]`. Ensure they are quickly cleaned up and not bound to long-lived objects inside the thread pool executor to prevent VRAM/RAM spikes.
 - Write unit tests ensuring `product_space` operations correctly pass tensors through the merge algorithms and yield valid representations.
+
+### 5. Implementation Status
+
+**Completed** (Steps 1–3):
+
+- **`src/lora_mergekit_merge.py`**: Added `merge_mode` dropdown (`"product_space"` default, `"matrix_space"` legacy) and `target_rank` integer (`-1` = auto/max input rank) to `INPUT_TYPES` and `lora_mergekit()` signature.
+- **Product-space merge path** in `process_key`: When `merge_mode == "product_space"` on UNet layers, the code now reconstructs full weight deltas `W_i = up_i @ down_i` (with conv reshape handling), passes them through the existing `calculate()` closure (reusing all merge algorithms unchanged), then SVD-decomposes the merged result back to `(up, down, alpha)` via `perform_lora_svd()` with symmetric singular value distribution. Alpha from SVD replaces the original `alpha_0`.
+- **Legacy path** (`matrix_space` or CLIP layers): Unchanged — up/down are merged independently as before.
+- Memory: Intermediate `delta_tensors` and `delta_merged` are explicitly `del`'d after use inside the thread worker.
+
+---
+
+## LoRA Save / Export Format
+
+### Output Format: Kohya/A1111 Standard (NOT HuggingFace PEFT)
+
+The `LoraSave` node (`src/lora_save.py`) saves merged LoRAs in **Kohya/Automatic1111 standard format** as safetensors files. This is the most widely compatible format across SD tools (A1111, ComfyUI, InvokeAI, etc.), but it is **not** the HuggingFace PEFT format.
+
+| Format | Key Pattern | This Project | Notes |
+|--------|-------------|:------------:|-------|
+| **Kohya / A1111** | `lora_unet_{key}.lora_up.weight` / `.lora_down.weight` / `.alpha` | **Saves as** | Most common SD LoRA format |
+| **Diffusers v1** | `{key}_lora.up.weight` / `.down.weight` | Loads only | Older diffusers training output |
+| **Diffusers v2** | `{key}.lora_B.weight` / `.lora_A.weight` | Loads only | Current diffusers training output |
+| **Diffusers v3** | `{key}.lora.up.weight` / `.lora.down.weight` | Loads only | Alternate diffusers naming |
+| **PEFT** | `base_model.model.{key}.lora_A.weight` / `.lora_B.weight` + metadata | **Not supported** | HuggingFace PEFT library output |
+| **Mochi** | `{key}.lora_B` / `.lora_A` | Loads only | Mochi-specific |
+| **Transformers** | `{key}.lora_linear_layer.up.weight` | Loads only | HuggingFace Transformers |
+| **Qwen** | `{key}.lora_B.default.weight` | Loads only | Qwen-specific PEFT variant |
+| **Lyco/SimpleTuner** | `lycoris_{key}.lora_up.weight` / `.lora_down.weight` | Loads only | SimpleTuner LyCORIS format |
+
+### Save Pipeline
+
+```
+LoraSave Node
+    │
+    ├─ lora['lora']  (LORA_KEY_DICT: ComfyUI internal format)
+    │     Keys are tuples: ("diffusion_model.layers.0.attention.to_q.weight", 0)
+    │     Values are LoRAAdapter with weights: (up, down, alpha, mid, dora_scale, reshape)
+    │
+    ├─ convert_to_regular_lora(model, state_dict)   ← FORMAT CONVERSION
+    │     ├── SD architecture: sd_to_diffusers_map() → proper diffusers key mapping
+    │     ├── DiT architecture: direct key transform (strip prefix, dots→underscores)
+    │     └── QKV split keys: concatenated before saving
+    │
+    └─ comfy.utils.save_torch_file(new_state_dict, path)  →  safetensors on disk
+```
+
+### Key Naming in Saved Files
+
+**SD1.5/SDXL** — Uses `sd_to_diffusers_map()` for proper key mapping:
+```
+Internal:  ("diffusion_model.input_blocks.1.1.transformer_blocks.0.attn1.to_q.weight", 0)
+    ↓ sd_to_diffusers_map()
+Saved:     lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_up.weight
+           lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight
+           lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q.alpha
+```
+
+**DiT / Flux / Wan / zImage / Qwen** — Direct key transformation:
+```
+Internal:  ("diffusion_model.layers.0.attention.to_q.weight", 0)
+    ↓ strip "diffusion_model.", strip ".weight", dots→underscores
+Saved:     lora_unet_layers_0_attention_to_q.lora_up.weight
+           lora_unet_layers_0_attention_to_q.lora_down.weight
+           lora_unet_layers_0_attention_to_q.alpha
+```
+
+### QKV Concatenation During Save
+
+ComfyUI internally splits QKV projections (e.g., `attention.qkv.weight`) into separate Q, K, V tuple-keyed entries with offsets. During save, `convert_to_regular_lora()` detects these (via `.qkv.weight` or `.in_proj_weight` in the base key) and concatenates the `up` tensors along dim=0 before writing, so the saved file has a single combined QKV entry matching the original model structure.
+
+### Alpha Handling
+
+| Internal Alpha | Saved Value |
+|---------------|-------------|
+| `None` | `torch.tensor(1.0)` (scale factor = 1.0 since alpha=rank) |
+| `torch.Tensor` | `.clone().detach().cpu()` |
+| `float` | `torch.tensor(float(value))` |
+
+### CLIP Weights
+
+CLIP LoRA layers are merged as part of the merge pipeline (using `strength_clip` and simple weighted average, independent of the selected merge algorithm). The merged CLIP weights are included in `lora['lora']` alongside UNet weights, so `convert_to_regular_lora()` processes and saves them together. There is no separate CLIP file — everything goes into one safetensors.
+
+### PEFT Format Gap
+
+The saved format is **not** compatible with HuggingFace PEFT's native loading (`peft.PeftModel.from_pretrained()`) which expects:
+- Keys prefixed with `base_model.model.`
+- `lora_A` / `lora_B` naming (not `lora_up` / `lora_down`)
+- Metadata keys (`peft_type`, `lora_alpha`, `lora_rank`, etc.) in the safetensors
+
+To use a saved LoRA with PEFT, users would need to either:
+1. Use a conversion script (not provided) to rename keys and add metadata
+2. Load via diffusers' `load_lora_weights()` which accepts the Kohya format directly
+3. Use ComfyUI which natively reads the Kohya format
+
+---
+
+## Plan: PEFT Format Save Support
+
+### Motivation
+
+External ComfyUI/Kohya LoRAs use the `lora_unet_` prefix with all dots replaced by underscores, making them un-loadable by diffusion-pipe's `ComfyPipeline.load_adapter_weights` (`models/base.py:497-516`). That method only handles the `diffusion_model.` prefix with dots preserved.
+
+Since ComfyUI's **internal tuple keys** already resolve the underscore ambiguity (they store the full dotted Python attribute path), the LoRA Merger can serve as a **Kohya → PEFT converter**: load any ComfyUI-supported LoRA, then re-save it in PEFT format with dots preserved. No standalone conversion script or per-model static mapping is needed.
+
+### Format Comparison
+
+| Property | Kohya (current) | PEFT (proposed) |
+|----------|----------------|-----------------|
+| Key dots | `.` → `_` (all dots flattened) | preserve `.` (original Python attribute path) |
+| Prefix | `lora_unet_` | `diffusion_model.` |
+| Down suffix | `.lora_down.weight` | `.lora_A.default.weight` |
+| Up suffix | `.lora_up.weight` | `.lora_B.default.weight` |
+| Alpha | separate `.alpha` key per layer | bake scaling into `lora_B`: `up *= alpha / rank`, omit `.alpha` keys |
+| Metadata | none | `lora_alpha=rank` and `lora_rank=rank` in safetensors metadata |
+
+### Key Observation
+
+The internal `lora['lora']` dict in ComfyUI uses **tuple keys** like `("diffusion_model.layers.0.attention.to_q.weight", 0)` where the first element preserves all dots. The current `convert_to_regular_lora()` function at `src/architectures/sd_lora.py:213-218` destroys this information:
+
+```python
+key_suffix = key_base.replace(".", "_")  # ← this is the problematic line
+```
+
+A parallel PEFT conversion function simply needs to **skip** this underscore replacement and apply the different prefix/suffix transformations.
+
+### Implementation Steps
+
+#### 1. Add `format` dropdown to `LoraSave` input types
+
+In `src/lora_save.py`, extend `INPUT_TYPES`:
+
+```python
+"format": (["kohya", "peft"], {"default": "kohya"}),
+```
+
+Pass the format selection through to the conversion function call.
+
+#### 2. Add `convert_to_peft_lora()` function
+
+In `src/architectures/sd_lora.py` (or a new `peft_lora.py`), implement a conversion function with the same structure as `convert_to_regular_lora()`:
+
+- **QKV groups**: Same concatenation logic as the existing Kohya path (`sd_lora.py:130-193`). diffusion-pipe uses fused QKV (`attention.qkv`), so concatenated keys should remain combined.
+- **SD architecture keys** (those in `diffusers_map`): Use the `diffusion_model.` prefix with the ComfyUI internal key path (preserving dots), not the diffusers-mapped path.
+- **DiT/zImage/Flux/Wan/Qwen keys** (those not in `diffusers_map`): Strip `.weight` suffix, keep dots, apply `diffusion_model.` prefix, use `lora_A.default` / `lora_B.default` suffixes.
+
+Key transformation example (zImage):
+
+```
+Internal:  ("diffusion_model.layers.0.feed_forward.w1.weight", 0)
+    ↓ strip .weight, keep dots, add lora_A/lora_B suffix
+PEFT:      diffusion_model.layers.0.feed_forward.w1.lora_A.default.weight
+           diffusion_model.layers.0.feed_forward.w1.lora_B.default.weight
+```
+
+Alpha handling:
+
+```python
+rank = down.shape[0]  # or up.shape[1]
+if alpha is not None and alpha != rank:
+    up = up * (alpha / rank)
+# No separate .alpha key in output
+```
+
+#### 3. Branch save logic in `lora_save()`
+
+```python
+if format == "peft":
+    new_state_dict = convert_to_peft_lora(model, state_dict)
+    metadata = {"lora_alpha": str(rank), "lora_rank": str(rank)}
+else:
+    new_state_dict = convert_to_regular_lora(model, state_dict)
+    metadata = None
+
+comfy.utils.save_torch_file(new_state_dict, save_path, metadata=metadata)
+```
+
+Note: `rank` may vary per layer. If so, store the most common rank in metadata (or omit rank metadata — diffusion-pipe's `load_adapter_weights` ignores metadata and infers rank from tensor shapes).
+
+#### 4. No architecture-specific code needed
+
+ComfyUI's internal tuple keys already resolve the underscore-to-dot ambiguity for **all 6 supported architectures**. The same conversion function works for SD1.5/SDXL, DiT, Flux, Wan 2.2, Qwen Image Edit, and zImage without any per-model static mappings.
+
+#### 5. Backward compatibility
+
+- `format` defaults to `"kohya"` — existing workflows are unaffected.
+- The `"matrix_space"` merge mode and all other nodes continue to work identically.
+- Saved PEFT files are loadable by diffusion-pipe's `load_adapter_weights` (strips `diffusion_model.` prefix, replaces `.weight` → `.default.weight`).
+
+### User Workflow
+
+To convert an existing Kohya LoRA for use with diffusion-pipe:
+
+1. **PM LoRA Power Stacker** — load the Kohya LoRA file (strength=1.0, no merge needed)
+2. **PM LoRA Stack Decompose** — extract `(up, down, alpha)` tensors (decompose=`none`)
+3. **PM LoRA Save** — set `format` = `peft`, enter filename
+
+The output safetensors is directly loadable by `model.load_adapter_weights(path)` in diffusion-pipe.

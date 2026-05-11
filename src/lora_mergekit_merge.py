@@ -30,7 +30,7 @@ from .types import (
     LORA_TENSORS_BY_LAYER,
     MergeMethod,
 )
-from .utility import map_device
+from .utility import map_device, perform_lora_svd
 # Import validation components
 from .validation import validate_tensor_shapes_compatible
 # Import spectral norm utilities
@@ -75,6 +75,26 @@ class LoraMergerMergekit:
                                "Prevents any single layer from dominating due to large weight magnitudes.\n"
                                "Common values: 0.5-2.0 (conservative), 1.0 (neutral), 2.0-5.0 (stronger effects).",
                 }),
+                "merge_mode": (["product_space", "matrix_space"], {
+                    "default": "product_space",
+                    "tooltip": "Merge mode determines how LoRA tensors are combined.\n"
+                               "'product_space': Reconstruct full weight deltas (up @ down) before merging, "
+                               "then SVD-decompose back. Preserves learned feature correlations between up/down columns. "
+                               "Recommended for all architectures.\n"
+                               "'matrix_space': Merge up and down matrices independently (legacy behavior). "
+                               "Can destroy subspace correlation between paired up/down columns, "
+                               "causing merged LoRAs to lose learned features.",
+                }),
+                "target_rank": ("INT", {
+                    "default": -1,
+                    "min": -1,
+                    "max": 256,
+                    "step": 1,
+                    "tooltip": "Target LoRA rank for SVD reconstruction after product-space merge.\n"
+                               "-1 = automatically use the maximum rank found among input LoRAs for each layer.\n"
+                               "Higher values retain more information but increase model size.\n"
+                               "Only applies when merge_mode='product_space'.",
+                }),
                 "merge_clip": ("BOOLEAN", {
                     "default": True,
                     "tooltip": "Whether to merge CLIP (text encoder) layers. If False, CLIP layers are excluded from the output and LoRA Apply will not modify the CLIP model.",
@@ -97,6 +117,8 @@ Inputs:
 - components: Decomposed LoRA tensors from LoRA Decompose node
 - strengths: Per-LoRA weight multipliers (strength_model for UNet, strength_clip for CLIP)
 - lambda_: Global scaling factor applied to final merged result (0-1)
+- merge_mode: How to combine LoRA matrices — 'product_space' (recommended) or 'matrix_space' (legacy)
+- target_rank: Output LoRA rank for product-space SVD reconstruction (-1 = auto/max input rank)
 - merge_clip: Whether to include CLIP layers in the merge (default: True)
 
 Outputs:
@@ -110,6 +132,8 @@ Outputs:
                       strengths: LORA_WEIGHTS = None,
                       lambda_: float = 1.0,
                       spectral_norm_scale: float = 0.0,
+                      merge_mode: str = "product_space",
+                      target_rank: int = -1,
                       merge_clip: bool = True,
                       device=None, dtype=None):
 
@@ -133,6 +157,7 @@ Outputs:
         # Adjust components to match the method requirements
         merge = self.merge(method=merge_method, method_args=method_args, lambda_=lambda_,
                            spectral_norm_scale=spectral_norm_scale, merge_clip=merge_clip,
+                           merge_mode=merge_mode, target_rank=target_rank,
                            device=device, dtype=dtype)
         # Clean up VRAM
         torch.cuda.empty_cache()
@@ -149,7 +174,7 @@ Outputs:
 
         return merge + (merge_context,)
 
-    def merge(self, method: MergeMethod, method_args, lambda_, spectral_norm_scale, merge_clip, device, dtype):
+    def merge(self, method: MergeMethod, method_args, lambda_, spectral_norm_scale, merge_clip, merge_mode, target_rank, device, dtype):
         # Separate CLIP and UNet layers
         all_clip_keys = [k for k in self.components.keys() if is_clip_layer(k)]
         all_unet_keys = [k for k in self.components.keys() if not is_clip_layer(k)]
@@ -167,6 +192,8 @@ Outputs:
                 logging.info(f"Skipping {len(all_clip_keys)} CLIP layers (merge_clip=False). Processing {len(all_unet_keys)} UNet layers only")
             else:
                 logging.info(f"Processing {len(all_unet_keys)} UNet layers (no CLIP layers detected)")
+
+        logging.info(f"Merge mode: {merge_mode}, target_rank: {target_rank}")
 
         pbar = comfy.utils.ProgressBar(len(keys_to_process))
         start = time.time()
@@ -249,30 +276,85 @@ Outputs:
             if len(down_tensors) > 0:
                 logging.debug(f"Key {key}: down_tensors[0] shape = {down_tensors[0].shape}")
 
-            up = calculate(up_tensors)
-            down = calculate(down_tensors)
-            alpha_0 = next(iter(lora_key_tuples.values()))[2]
+            if merge_mode == "product_space" and not is_clip:
+                # Product-space merging: reconstruct full deltas, merge, then SVD-decompose back
+                # This preserves the correlation between up/down column pairs
+                layer_start = time.time()
+                is_conv = up_tensors[0].dim() == 4
 
-            # Debug logging for results
-            logging.debug(f"Key {key}: merged up shape = {up.shape}, merged down shape = {down.shape}")
+                # Reconstruct full weight deltas W_i = up_i @ down_i
+                delta_tensors = []
+                for up_t, down_t in zip(up_tensors, down_tensors):
+                    if is_conv:
+                        up_2d = up_t.squeeze(-1).squeeze(-1)
+                        down_2d = down_t.reshape(down_t.shape[0], -1)
+                    else:
+                        up_2d = up_t
+                        down_2d = down_t
+                    delta_tensors.append(up_2d @ down_2d)
+                    del up_2d, down_2d
 
-            # Sanity check: up should be (out_features, rank) and down should be (rank, in_features)
-            # For LoRA to work, up.shape[1] should equal down.shape[0] (the rank dimension)
-            # If they're swapped, we'll detect it here
-            if len(up.shape) == 2 and len(down.shape) == 2:
-                # Check if up and down appear to be swapped
-                # up should have more elements in dim 0 than dim 1 (tall matrix)
-                # down should have more elements in dim 1 than dim 0 (wide matrix)
-                up_is_tall = up.shape[0] > up.shape[1]
-                down_is_wide = down.shape[1] > down.shape[0]
+                # Merge the reconstructed deltas using the selected algorithm
+                delta_merged = calculate(delta_tensors)
+                del delta_tensors
 
-                # If up is NOT tall or down is NOT wide, they might be swapped
-                if not up_is_tall and down_is_wide:
-                    # up appears to be a wide matrix, might need transpose
-                    logging.warning(f"Key {key}: up tensor appears to be transposed (shape {up.shape}). This may cause issues.")
-                if up_is_tall and not down_is_wide:
-                    # down appears to be a tall matrix, might need transpose
-                    logging.warning(f"Key {key}: down tensor appears to be transposed (shape {down.shape}). This may cause issues.")
+                # Determine target rank for SVD reconstruction
+                if target_rank == -1:
+                    svd_rank = max(u.shape[1] for u in up_tensors)
+                else:
+                    svd_rank = target_rank
+
+                # SVD-decompose the merged delta back into up/down using randomized SVD
+                # (much faster than full SVD with negligible quality loss)
+                up, down, new_alpha = perform_lora_svd(
+                    weight=delta_merged,
+                    target_rank=svd_rank,
+                    device=device,
+                    dtype=dtype,
+                    distribute_singular_values=True,
+                    use_rsvd=True,
+                )
+                del delta_merged
+
+                # Reshape back for conv layers
+                if is_conv:
+                    out_features = up.shape[0]
+                    in_features = down.shape[1]
+                    kernel_h = up_tensors[0].shape[2]
+                    kernel_w = up_tensors[0].shape[3]
+                    down = down.reshape(svd_rank, in_features, kernel_h, kernel_w)
+                    up = up.reshape(out_features, svd_rank, 1, 1)
+
+                alpha_0 = new_alpha
+
+                layer_elapsed = time.time() - layer_start
+                logging.info(f"[product_space] {key} — up {list(up.shape)}, down {list(down.shape)}, rank {svd_rank}, {layer_elapsed:.2f}s")
+            else:
+                # Matrix-space merging (legacy): merge up and down independently
+                up = calculate(up_tensors)
+                down = calculate(down_tensors)
+                alpha_0 = next(iter(lora_key_tuples.values()))[2]
+
+                # Debug logging for results
+                logging.debug(f"Key {key}: merged up shape = {up.shape}, merged down shape = {down.shape}")
+
+                # Sanity check: up should be (out_features, rank) and down should be (rank, in_features)
+                # For LoRA to work, up.shape[1] should equal down.shape[0] (the rank dimension)
+                # If they're swapped, we'll detect it here
+                if len(up.shape) == 2 and len(down.shape) == 2:
+                    # Check if up and down appear to be swapped
+                    # up should have more elements in dim 0 than dim 1 (tall matrix)
+                    # down should have more elements in dim 1 than dim 0 (wide matrix)
+                    up_is_tall = up.shape[0] > up.shape[1]
+                    down_is_wide = down.shape[1] > down.shape[0]
+
+                    # If up is NOT tall or down is NOT wide, they might be swapped
+                    if not up_is_tall and down_is_wide:
+                        # up appears to be a wide matrix, might need transpose
+                        logging.warning(f"Key {key}: up tensor appears to be transposed (shape {up.shape}). This may cause issues.")
+                    if up_is_tall and not down_is_wide:
+                        # down appears to be a tall matrix, might need transpose
+                        logging.warning(f"Key {key}: down tensor appears to be transposed (shape {down.shape}). This may cause issues.")
 
             return key, (up, down, alpha_0)
 
@@ -281,6 +363,7 @@ Outputs:
         # Batch progress bar updates to reduce overhead for large layer counts (900+)
         update_frequency = max(1, len(keys_to_process) // 100)  # Update at most 100 times
         completed_count = 0
+        total_keys = len(keys_to_process)
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             # distribute the work across available devices
@@ -294,9 +377,15 @@ Outputs:
                                                           loaded_keys=set(keys_to_process))
                 completed_count += 1
                 # Only update progress bar in batches
-                if completed_count % update_frequency == 0 or completed_count == len(keys_to_process):
-                    batch_size = update_frequency if completed_count < len(keys_to_process) else (completed_count % update_frequency or update_frequency)
+                if completed_count % update_frequency == 0 or completed_count == total_keys:
+                    batch_size = update_frequency if completed_count < total_keys else (completed_count % update_frequency or update_frequency)
                     pbar.update(batch_size)
+                # Log progress to console every ~10% or every 50 layers (whichever is less frequent)
+                log_interval = max(1, min(total_keys // 10, 50))
+                if completed_count % log_interval == 0 or completed_count == total_keys:
+                    elapsed = time.time() - start
+                    pct = (completed_count / total_keys) * 100
+                    logging.info(f"[merge progress] {completed_count}/{total_keys} layers ({pct:.0f}%) — {elapsed:.1f}s elapsed")
 
         # Explicitly synchronize - ensure all work is complete before proceeding
         torch.cuda.synchronize() if torch.cuda.is_available() else None
